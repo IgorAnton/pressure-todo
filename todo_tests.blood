@@ -1,0 +1,122 @@
+// End-to-end tests: the real app and effects on an in-memory database, one browser per cookie jar.
+
+namespace todo
+
+/// The cookie a browser keeps after `set` (a `Set-Cookie` value, or "" if there was none).
+priv fn t_jar(set: str, old: str) -> str {
+    if set.is_empty() { return old.clone() }
+    let end: u64 = set.find(";") ?? set.len()
+    set[..end].clone()
+}
+
+priv fn t_form(path: str, jar: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).header("content-type", "application/x-www-form-urlencoded").header("Cookie", jar).body_text(body)
+}
+
+test "names are letters, digits, '-', '_' and '.'" {
+    assert valid_name("ada") && valid_name("Ada_Lovelace-1815.x")
+    assert !valid_name("") && !valid_name("ada lovelace") && !valid_name("<b>") && !valid_name("ädä")
+    assert !valid_name("a123456789012345678901234567890123")
+}
+
+test "each account keeps its own todos, and other accounts can't change them" {
+    // A real clock: sessions expire, and Clock.Fixed reads the epoch.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, crypto.Unaudited, sql.sqlite.Memory } {
+        provide { todo.Store, http.SseHub.Memory(http.SseHubConfig {}) } {
+            provide { todo.Http } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let first = srv.get("/")
+                assert first.status == 303 && first.header("location") == .Some("/login")
+
+                let up = srv.call(t_form("/signup", "", "name=ada&password=lovelace1815"))
+                assert up.status == 303 && up.header("location") == .Some("/")
+                let ada: str = t_jar((up.header("set-cookie") ?? "").to_owned(), "")
+                assert ada.starts_with("session=")
+
+                assert srv.call(t_form("/todos", ada, "text=buy+milk")).status == 303
+                assert srv.call(t_form("/todos", ada, "text=%3Cscript%3Ealert(1)%3C%2Fscript%3E")).status == 303
+                assert srv.call(t_form("/todos/1/toggle", ada, "")).status == 303
+                let page: str = srv.call(http.TestReq.get("/").header("Cookie", ada)).body_text()?
+                assert page.contains("<span>ada</span>")
+                assert page.contains("<li class=\"done\">") && page.contains("buy milk")
+                assert page.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !page.contains("<script>")
+                assert page.contains("1 left")
+
+                let bob_up = srv.call(t_form("/signup", "", "name=bob&password=builder123"))
+                let bob: str = t_jar((bob_up.header("set-cookie") ?? "").to_owned(), "")
+                assert srv.call(t_form("/todos/1/delete", bob, "")).status == 303
+                assert srv.call(t_form("/todos/2/toggle", bob, "")).status == 303
+                let bobs: str = srv.call(http.TestReq.get("/").header("Cookie", bob)).body_text()?
+                assert bobs.contains("<span>bob</span>") && bobs.contains("Nothing to do yet.")
+                let still: str = srv.call(http.TestReq.get("/").header("Cookie", ada)).body_text()?
+                assert still.contains("buy milk") && still.contains("1 left")
+
+                assert srv.call(t_form("/todos/1/delete", ada, "")).status == 303
+                let after: str = srv.call(http.TestReq.get("/").header("Cookie", ada)).body_text()?
+                assert !after.contains("buy milk") && after.contains("1 left")
+            }
+        }
+    }
+}
+
+test "logging in checks the password, and a name is taken once" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, crypto.Unaudited, sql.sqlite.Memory } {
+        provide { todo.Store, http.SseHub.Memory(http.SseHubConfig {}) } {
+            provide { todo.Http } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let up = srv.call(t_form("/signup", "", "name=ada&password=lovelace1815"))
+                let ada: str = t_jar((up.header("set-cookie") ?? "").to_owned(), "")
+                let out = srv.call(t_form("/logout", ada, ""))
+                assert out.status == 303 && out.header("location") == .Some("/login")
+                let gone: str = t_jar((out.header("set-cookie") ?? "").to_owned(), ada)
+                assert srv.call(http.TestReq.get("/").header("Cookie", gone)).status == 303
+
+                let wrong = srv.call(t_form("/login", "", "name=ada&password=babbage1234"))
+                assert wrong.status == 303 && wrong.header("location") == .Some("/login?name=ada")
+                let told: str = t_jar((wrong.header("set-cookie") ?? "").to_owned(), "")
+                let form: str = srv.call(http.TestReq.get("/login?name=ada").header("Cookie", told)).body_text()?
+                assert form.contains("wrong name or password") && form.contains("value=\"ada\"")
+                let nobody = srv.call(t_form("/login", "", "name=nobody&password=whatever1"))
+                assert nobody.header("location") == .Some("/login?name=nobody")
+
+                let twice = srv.call(t_form("/signup", "", "name=ada&password=another123"))
+                let flash: str = t_jar((twice.header("set-cookie") ?? "").to_owned(), "")
+                assert srv.call(http.TestReq.get("/signup").header("Cookie", flash)).body_text()?.contains("that name is taken")
+
+                let short = srv.call(t_form("/signup", "", "name=eve&password=short"))
+                assert short.header("location") == .Some("/signup?name=eve")
+                let bad_name = srv.call(t_form("/signup", "", "name=%3Cb%3E&password=longenough1"))
+                assert bad_name.header("location") == .Some("/signup")
+
+                let back = srv.call(t_form("/login", "", "name=ada&password=lovelace1815"))
+                assert back.status == 303 && back.header("location") == .Some("/")
+                let again: str = t_jar((back.header("set-cookie") ?? "").to_owned(), "")
+                assert srv.call(http.TestReq.get("/").header("Cookie", again)).status == 200
+            }
+        }
+    }
+}
+
+test "forged sessions and cross-site posts are refused, and pages carry a strict CSP" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, crypto.Unaudited, sql.sqlite.Memory } {
+        provide { todo.Store, http.SseHub.Memory(http.SseHubConfig {}) } {
+            provide { todo.Http } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let forged = srv.call(http.TestReq.get("/").header("Cookie", "session=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+                assert forged.status == 303 && forged.header("location") == .Some("/login")
+
+                let up = srv.call(t_form("/signup", "", "name=ada&password=lovelace1815"))
+                let ada: str = t_jar((up.header("set-cookie") ?? "").to_owned(), "")
+                let cross = srv.call(t_form("/todos", ada, "text=pwned").header("Sec-Fetch-Site", "cross-site"))
+                assert cross.status == 403
+                assert !srv.call(http.TestReq.get("/").header("Cookie", ada)).body_text()?.contains("pwned")
+
+                let page = srv.get("/login")
+                assert (page.header("content-security-policy") ?? "").starts_with("default-src 'none'")
+                assert page.header("x-frame-options") == .Some("DENY")
+                let css = srv.get("/style.css")
+                assert css.status == 200 && css.header("content-type") == .Some("text/css; charset=utf-8")
+            }
+        }
+    }
+}

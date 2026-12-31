@@ -1,0 +1,114 @@
+// The HTML pages. Every value from a user goes through `html.escape_text` or
+// `html.escape_attr`, so a todo like `<script>` shows as text.
+
+namespace todo
+
+priv fn cat(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+/// A whole page around `body`.
+pub fn page(title: str, body: str) -> str {
+    cat([
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<title>${html.escape_text(title)}</title><link rel=\"stylesheet\" href=\"/style.css\"></head>",
+        "<body><main>$body</main></body></html>\n",
+    ])
+}
+
+priv fn flash_box(flash: str) -> str {
+    if flash.is_empty() { "" } else { "<p class=\"flash\" role=\"alert\">${html.escape_text(flash)}</p>" }
+}
+
+/// The fixed text of the log-in or sign-up page.
+pub struct AccountForm {
+    pub title: str,
+    /// Where the form posts.
+    pub action: str,
+    pub button: str,
+    /// The link to the other page, and its text.
+    pub other_link: str,
+    pub other: str,
+}
+
+/// The log-in or sign-up page, with `name` filled in and `flash` shown above it.
+pub fn account_form(f: AccountForm, name: str, flash: str) -> str {
+    let title: str = f.title.clone()
+    let action: str = f.action.clone()
+    let button: str = f.button.clone()
+    let other: str = f.other.clone()
+    let other_link: str = f.other_link.clone()
+    page(title, cat([
+        "<h1>${html.escape_text(title)}</h1>${flash_box(flash)}",
+        "<form method=\"post\" action=\"${html.escape_attr(action)}\" class=\"account\">",
+        "<label>Name <input name=\"name\" value=\"${html.escape_attr(name)}\" maxlength=\"32\" required autofocus autocomplete=\"username\"></label>",
+        "<label>Password <input name=\"password\" type=\"password\" minlength=\"8\" maxlength=\"128\" required autocomplete=\"current-password\"></label>",
+        "<button>${html.escape_text(button)}</button></form>",
+        "<p class=\"other\"><a href=\"${html.escape_attr(other_link)}\">${html.escape_text(other)}</a></p>",
+    ]))
+}
+
+priv fn todo_item(t: Todo) -> str {
+    let mark: str = if t.done { "✓" } else { "" }
+    let state: str = if t.done { "done" } else { "open" }
+    let label: str = if t.done { "Mark as not done" } else { "Mark as done" }
+    cat([
+        "<li class=\"$state\">",
+        "<form method=\"post\" action=\"/todos/${t.id}/toggle\"><button class=\"check\" aria-label=\"$label\">$mark</button></form>",
+        "<span class=\"text\">${html.escape_text(t.text)}</span>",
+        "<form method=\"post\" action=\"/todos/${t.id}/delete\"><button class=\"delete\" aria-label=\"Delete\">×</button></form>",
+        "</li>",
+    ])
+}
+
+/// The todo list of user `name`.
+pub fn todo_list(name: str, todos: [Todo], flash: str) -> str {
+    let open: u64 = 0
+    for t in todos { if !t.done { open += 1 } }
+    let items: Vec<str> = [todo_item(t) for t in todos]
+    let list: str = if todos.is_empty() {
+        "<p class=\"empty\">Nothing to do yet.</p>"
+    } else {
+        "<ul class=\"todos\">${std.text.join(items, "")}</ul>"
+    }
+    let left: str = if open == 1 { "1 left" } else { "$open left" }
+    page("Todos", cat([
+        "<header><h1>Todos</h1><form method=\"post\" action=\"/logout\" class=\"logout\">",
+        "<span>${html.escape_text(name)}</span><button>Log out</button></form></header>",
+        flash_box(flash),
+        "<form method=\"post\" action=\"/todos\" class=\"add\">",
+        "<input name=\"text\" maxlength=\"200\" placeholder=\"What needs doing?\" aria-label=\"New todo\" required autofocus>",
+        "<button>Add</button></form>",
+        list,
+        "<p class=\"count\">$left</p>",
+    ]))
+}
+
+pub const STYLE: str = """
+:root { color-scheme: light dark; --fg: #1d1d1f; --bg: #f5f5f7; --card: #fff; --muted: #6e6e73; --line: #d2d2d7; --accent: #0a66c2; --bad: #b3261e; }
+@media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --bg: #111; --card: #1c1c1e; --muted: #98989d; --line: #3a3a3c; --accent: #4c9aff; --bad: #ff8a80; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+main { max-width: 34rem; margin: 3rem auto; padding: 1.5rem; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+h1 { margin: 0 0 1rem; font-size: 1.6rem; }
+header { display: flex; justify-content: space-between; align-items: baseline; }
+form { margin: 0; }
+input { font: inherit; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+button { font: inherit; padding: .5rem .9rem; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
+.account label { display: block; margin-bottom: .8rem; }
+.account input { display: block; width: 100%; margin-top: .25rem; }
+.other, .count, .empty { color: var(--muted); }
+a { color: var(--accent); }
+.flash { padding: .6rem .8rem; border-radius: 8px; border: 1px solid var(--bad); color: var(--bad); }
+.logout { display: flex; gap: .6rem; align-items: baseline; color: var(--muted); }
+.logout button { background: none; color: var(--accent); padding: .2rem .5rem; }
+.add { display: flex; gap: .5rem; margin-bottom: 1rem; }
+.add input { flex: 1; }
+.todos { list-style: none; margin: 0; padding: 0; }
+.todos li { display: flex; align-items: center; gap: .7rem; padding: .5rem 0; border-bottom: 1px solid var(--line); }
+.todos .text { flex: 1; overflow-wrap: anywhere; }
+.todos .done .text { color: var(--muted); text-decoration: line-through; }
+.check { width: 1.7rem; height: 1.7rem; padding: 0; border-radius: 50%; background: none; color: var(--accent); }
+.done .check { background: var(--accent); color: #fff; }
+.delete { padding: 0 .5rem; background: none; border-color: transparent; color: var(--muted); font-size: 1.3rem; }
+.delete:hover { color: var(--bad); }
+"""

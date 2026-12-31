@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/todo
+
+# The database and the session key the app creates on first run.
+todo.db
+todo.db-*
+todo.secret

@@ -1,0 +1,286 @@
+// A todo app: sign up, log in, and keep a todo list in SQLite. Pages are plain HTML forms, so it
+// needs no JavaScript. Handlers stay pure: they reach the database only through the effects in
+// store.blood, and know who is logged in only from the encrypted session cookie.
+
+namespace todo
+
+@derive(Copy)
+pub struct State {}
+
+pub const MAX_NAME_BYTES: u64 = 32
+pub const MIN_PASSWORD_BYTES: u64 = 8
+pub const MAX_PASSWORD_BYTES: u64 = 128
+pub const MAX_TODO_BYTES: u64 = 200
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Sends the browser to `path` with a GET: the answer to every form post.
+priv fn go(mut c: pressure.Ctx<State>, path: str) { let _ = c.redirect(303, path) }
+
+/// Shows `message` on the next page.
+priv fn flash(mut c: pressure.Ctx<State>, message: str) { let _ = c.session_set("flash", message) }
+
+priv fn take_flash(mut c: pressure.Ctx<State>) -> str {
+    let f: str = c.session("flash") ?? ""
+    if !f.is_empty() { c.session_remove("flash") }
+    f
+}
+
+/// The logged-in user's id, or 0.
+priv fn user(mut c: pressure.Ctx<State>) -> i64 { std.num.parse_i64(c.session("user") ?? "") ?? 0 }
+
+priv fn todo_input(user: i64, id: i64, text: str) -> str { std.json.encode(TodoInput { user, id, text: text.clone() }) }
+
+/// A name is 1 to 32 bytes of letters, digits, `-`, `_` and `.`.
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        // a-z, A-Z, 0-9, '-', '_', '.'
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok { return false }
+    }
+    true
+}
+
+/// Answers the error page for an effect that failed in a way the user can't fix.
+priv fn failed(mut c: pressure.Ctx<State>, message: str) {
+    c.log("effect failed: $message")
+    c.html(500, page("Something went wrong", "<h1>Something went wrong</h1><p>${html.escape_text(message)}</p><p><a href=\"/\">Back</a></p>"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------------------------------------------
+
+/// A strict Content-Security-Policy: no scripts at all, styles only from this site, forms only
+/// posting back to it, and no framing.
+priv fn csp(mut c: pressure.Ctx<State>, s: State) {
+    let _ = c.header_set("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    c.next(s)
+}
+
+/// Sends visitors who aren't logged in to the log-in page.
+priv fn require_user(mut c: pressure.Ctx<State>, s: State) {
+    if user(mut c) == 0 {
+        go(mut c, "/login")
+        return c.abort()
+    }
+    c.next(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounts
+// ---------------------------------------------------------------------------------------------
+
+priv fn signup_page(mut c: pressure.Ctx<State>, _s: State) {
+    if user(mut c) != 0 { return go(mut c, "/") }
+    let f: str = take_flash(mut c)
+    let form = AccountForm { title: "Sign up", action: "/signup", button: "Create account", other: "I have an account", other_link: "/login" }
+    c.html(200, account_form(form, c.default_query("name", ""), f))
+}
+
+priv fn login_page(mut c: pressure.Ctx<State>, _s: State) {
+    if user(mut c) != 0 { return go(mut c, "/") }
+    let f: str = take_flash(mut c)
+    let form = AccountForm { title: "Log in", action: "/login", button: "Log in", other: "Create an account", other_link: "/signup" }
+    c.html(200, account_form(form, c.default_query("name", ""), f))
+}
+
+/// Reads the form, or flashes why it can't be used and sends the user back.
+priv fn credentials(mut c: pressure.Ctx<State>, back: str) -> Option<Credentials> {
+    let name: str = (c.post_form("name") ?? "").trim()
+    let password: str = c.post_form("password") ?? ""
+    if !valid_name(name) {
+        flash(mut c, "A name is 1 to $MAX_NAME_BYTES letters, digits, '-', '_' or '.'.")
+        go(mut c, back)
+        return .None
+    }
+    if password.len() < MIN_PASSWORD_BYTES || password.len() > MAX_PASSWORD_BYTES {
+        flash(mut c, "A password is $MIN_PASSWORD_BYTES to $MAX_PASSWORD_BYTES characters.")
+        go(mut c, "$back?name=$name")
+        return .None
+    }
+    .Some(Credentials { name: name.clone(), password: password.clone() })
+}
+
+priv fn signup(mut c: pressure.Ctx<State>, _s: State) {
+    let creds: Credentials = credentials(mut c, "/signup") ?? return
+    c.perform("user.signup", std.json.encode(creds), entered)
+}
+
+priv fn login(mut c: pressure.Ctx<State>, _s: State) {
+    let creds: Credentials = credentials(mut c, "/login") ?? return
+    c.perform("user.login", std.json.encode(creds), entered)
+}
+
+/// After a sign-up or log-in: keeps the account in a fresh session, or explains what went wrong.
+priv fn entered(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(json) => {
+            let a: Account = std.json.decode<Account>(json) catch {
+                e => return failed(mut c, "bad account data: ${std.text.show(e)}"),
+            }
+            c.session_clear()
+            let _ = c.session_set("user", "${a.id}")
+            let _ = c.session_set("name", a.name)
+            go(mut c, "/")
+        },
+        .Err(msg) => {
+            let name: str = (c.post_form("name") ?? "").trim()
+            flash(mut c, msg)
+            go(mut c, "${c.path()}?name=$name")
+        },
+    }
+}
+
+priv fn logout(mut c: pressure.Ctx<State>, _s: State) {
+    c.session_clear()
+    go(mut c, "/login")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Todos
+// ---------------------------------------------------------------------------------------------
+
+priv fn home(mut c: pressure.Ctx<State>, _s: State) {
+    let u: i64 = user(mut c)
+    c.perform("todo.list", todo_input(u, 0, ""), show)
+}
+
+priv fn show(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    match r {
+        .Ok(json) => {
+            let todos: Vec<Todo> = std.json.decode<Vec<Todo>>(json) catch {
+                e => return failed(mut c, "bad todo data: ${std.text.show(e)}"),
+            }
+            let name: str = c.session("name") ?? ""
+            let f: str = take_flash(mut c)
+            c.html(200, todo_list(name, todos, f))
+        },
+        .Err(msg) => failed(mut c, msg),
+    }
+}
+
+priv fn add(mut c: pressure.Ctx<State>, _s: State) {
+    let text: str = (c.post_form("text") ?? "").trim()
+    if text.is_empty() { return go(mut c, "/") }
+    if text.len() > MAX_TODO_BYTES {
+        flash(mut c, "A todo is at most $MAX_TODO_BYTES characters.")
+        return go(mut c, "/")
+    }
+    let u: i64 = user(mut c)
+    c.perform("todo.add", todo_input(u, 0, text), changed)
+}
+
+/// The todo id in the path, or 0.
+priv fn todo_id(c: pressure.Ctx<State>) -> i64 { std.num.parse_i64(c.param("id")) ?? 0 }
+
+priv fn toggle(mut c: pressure.Ctx<State>, _s: State) {
+    let u: i64 = user(mut c)
+    c.perform("todo.toggle", todo_input(u, todo_id(c), ""), changed)
+}
+
+priv fn delete(mut c: pressure.Ctx<State>, _s: State) {
+    let u: i64 = user(mut c)
+    c.perform("todo.delete", todo_input(u, todo_id(c), ""), changed)
+}
+
+/// After a change: back to the list, with the reason if it was refused.
+priv fn changed(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
+    if r is .Err(msg) { flash(mut c, msg) }
+    go(mut c, "/")
+}
+
+priv fn style(mut c: pressure.Ctx<State>, _s: State) {
+    let _ = c.header_set("Cache-Control", "public, max-age=3600")
+    c.data(200, "text/css; charset=utf-8", std.bytes.of_str(STYLE).view_of())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The app
+// ---------------------------------------------------------------------------------------------
+
+/// The routes. `secret` keys the session cookie; `secure_cookies` marks cookies HTTPS-only.
+pub fn app(secret: str, secure_cookies: bool) -> pressure.App<State> fails { pressure.BuildError } {
+    let e = pressure.Engine.new(State {})
+    e.secret(pressure.Secret { key: secret.clone() })
+    e.options.server_header = "pressure"
+    e.options.access_log = true
+    e.options.secure_cookies = secure_cookies
+    e.options.session_max_age_s = 30 * 24 * 3600
+    e.use(pressure.secure_headers<State>())
+    e.use(csp)
+    e.get("/style.css", style)
+    e.get("/signup", signup_page)
+    e.post("/signup", signup)
+    e.get("/login", login_page)
+    e.post("/login", login)
+    e.post("/logout", logout)
+    let mine = e.group("")
+    mine.use(require_user)
+    mine.get("/", home)
+    mine.post("/todos", add)
+    mine.post("/todos/:id/toggle", toggle)
+    mine.post("/todos/:id/delete", delete)
+    e.mount(move mine)
+    e.build()?
+}
+
+/// The session key: `APP_SECRET`, else the one saved in `path`, else a new one saved there, so
+/// sessions survive restarts.
+pub fn load_secret(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let env: str = std.sys.Env.var("APP_SECRET") ?? ""
+    if env.len() >= pressure.MIN_SECRET_BYTES { return env }
+    let saved: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 4096) catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.bytes.Bytes.new(),
+        _ => ?,
+    }
+    let text: str = (std.bytes.to_str(saved.view_of()) ?? "").trim()
+    if text.len() >= pressure.MIN_SECRET_BYTES { return text }
+    let fresh: str = pressure.random_token(32)?
+    std.sys.write_text(path, fresh)?
+    fresh
+}
+
+/// Cookies are HTTPS-only unless `SECURE_COOKIES=0`. Browsers accept them on http://localhost.
+priv fn secure_cookies() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("SECURE_COOKIES") is .Some(v) { return v != "0" }
+    true
+}
+
+/// The `http.Exchange` the server runs: it routes with the app and carries out its effects.
+layer todo.Http: http.Exchange needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random, pressure.Effects, http.SseHub } fails { pressure.BuildError, std.sys.IoError, std.os.Errno } {
+    let key: str = load_secret("todo.secret")?
+    let secure: bool = secure_cookies()
+    let a: pressure.App<State> = app(key, secure)?
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { a.register(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        a.respond_exchange(meta, mut req)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        provide { std.sys.Host, crypto.Unaudited, sql.sqlite.Open("todo.db", .{}) } {
+            provide { todo.Store, http.SseHub.Memory(http.SseHubConfig {}) } {
+                provide { todo.Http } {
+                    std.sys.Stdio.eprintln("todo on http://localhost:8080")
+                    pressure.serve_stream(pressure.Config { port: 8080 })?
+                }
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("server error: ${kind} ${path}")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("could not start: check that todo.db can be opened and port 8080 is free")
+            1
+        },
+    }
+}

@@ -1,0 +1,69 @@
+# Pressure todo
+
+A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.2.2. It covers
+accounts, a SQLite database and server-rendered pages:
+
+- **Accounts:** sign up, log in and log out. Passwords are hashed with Argon2id, and a log-in
+  takes as long for an unknown name as for a wrong password.
+- **Sessions:** the logged-in user lives in Pressure's encrypted session cookie, so the server
+  keeps no session table.
+- **Todos:** add, tick and delete them, stored per user in `todo.db` (SQLite, through Blood's
+  `sql` package). Migrations run at start-up.
+- **Plain HTML forms:** every page works without JavaScript, and every value from a user is
+  escaped.
+
+## Run it
+
+Needs Blood 0.0.28 and Clang 16 or newer.
+
+```sh
+blood build todo.main -o todo.exe
+./todo.exe
+```
+
+Open http://localhost:8080. Use `localhost` rather than `127.0.0.1`: session cookies are
+HTTPS-only, and browsers allow those over plain HTTP only on `localhost`. Set `SECURE_COOKIES=0`
+to drop that flag, for example behind another host name in development.
+
+On first run the app creates `todo.db` and a session key in `todo.secret`, so sessions survive
+restarts. Set `APP_SECRET` (32 bytes or more) to use your own key instead. Deleting
+`todo.secret` logs everyone out.
+
+## Test it
+
+```sh
+blood test
+```
+
+The tests run the real app and database layer on an in-memory SQLite database. They check that
+one account can't see or change another's todos, that passwords and duplicate names are
+handled, and that forged sessions and cross-site posts are refused.
+
+## How it fits together
+
+| File | What it holds |
+|---|---|
+| `main.blood` | Routes, handlers, middleware, and the server |
+| `store.blood` | The database: migrations, and the effects handlers call |
+| `pages.blood` | The HTML pages and the stylesheet |
+| `todo_tests.blood` | End-to-end tests |
+
+Pressure handlers are pure, so they can't open the database themselves. Each one calls
+`c.perform("todo.add", input, then)`, and the `todo.Store` effects layer runs the SQL. The user
+id in every effect comes from the session, never from the form, and every todo query filters on
+it.
+
+Security, beyond Pressure's defaults:
+- **Content-Security-Policy:** pages send a strict CSP, with no scripts at all, styles only from
+  this site, forms that only post back to it, and no framing.
+- **Cross-site posts:** Pressure's cross-origin protection refuses them (`403`), so the forms
+  need no CSRF tokens.
+
+## Limits
+
+- **Unaudited crypto:** Blood's own cryptography is unaudited, and it hashes the passwords and
+  seals the session cookie here.
+- **No log-in rate limit:** Pressure's rate limit needs a trusted proxy to identify clients. To
+  slow password guessing in production, put the app behind a proxy and enable
+  `e.rate_limit(...)` with `trusted_proxies`.
+- **One process:** SQLite allows one writer at a time, so the app serves from a single process.

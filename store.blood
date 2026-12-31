@@ -1,0 +1,167 @@
+// The database: users and their todos in SQLite. Handlers reach it only through these effects,
+// with JSON in and out:
+//
+// - `user.signup`, `user.login`: `Credentials` in, `Account` out.
+// - `todo.list`: `TodoInput` in, the user's `Todo`s out.
+// - `todo.add`, `todo.toggle`, `todo.delete`: `TodoInput` in, `"ok"` out.
+//
+// The user in a `TodoInput` comes from the session, never from the form, and every todo query
+// filters on it, so nobody can see or change another user's todos.
+
+namespace todo
+
+/// The most todos one list holds.
+pub const MAX_TODOS: i64 = 500
+
+@derive(sql.Row)
+pub struct User {
+    pub id: i64,
+    pub name: str,
+    pub password: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct Account {
+    pub id: i64,
+    pub name: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct Todo {
+    pub id: i64,
+    pub text: str,
+    pub done: bool,
+}
+
+@derive(std.Json)
+pub struct Credentials {
+    pub name: str,
+    pub password: str,
+}
+
+@derive(std.Json)
+pub struct TodoInput {
+    pub user: i64,
+    pub id: i64,
+    pub text: str,
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "create_users",
+            up: "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, password TEXT NOT NULL)",
+        },
+        sql.Migration {
+            version: 2,
+            name: "create_todos",
+            up: "CREATE TABLE todos(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)",
+        },
+        sql.Migration { version: 3, name: "index_todos_by_user", up: "CREATE INDEX todos_by_user ON todos(user_id, id)" },
+    ]
+}
+
+/// The effects, over whichever `sql.Db` is provided. Migrations run when the layer starts.
+layer todo.Store: pressure.Effects needs { sql.Db, crypto.Crypto, std.sys.Random } fails { sql.Error, crypto.Error, std.os.Errno } {
+    let _applied: u64 = sql.migrate(migrations())?
+    // Checked against when a name is unknown, so a login takes as long whether or not it exists.
+    let decoy: str = pressure.hash_password("not anyone's password")?
+    fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
+        match op {
+            "user.signup" => db_signup(input)?,
+            "user.login" => db_login(input, decoy)?,
+            "todo.list" => db_list(input)?,
+            "todo.add" => db_add(input)?,
+            "todo.toggle" => db_toggle(input)?,
+            "todo.delete" => db_remove(input)?,
+            _ => fail pressure.EffectError { message: "no effect named $op" },
+        }
+    }
+}
+
+priv fn refused(message: str) -> pressure.EffectError { pressure.EffectError { message: message.clone() } }
+
+priv fn broken() -> pressure.EffectError { pressure.EffectError { message: "the database failed; try again" } }
+
+priv fn db_credentials(input: str) -> Credentials fails { pressure.EffectError } {
+    std.json.decode<Credentials>(input) catch {
+        _ => fail refused("bad effect input"),
+    }
+}
+
+priv fn db_todo_input(input: str) -> TodoInput fails { pressure.EffectError } {
+    std.json.decode<TodoInput>(input) catch {
+        _ => fail refused("bad effect input"),
+    }
+}
+
+priv fn db_signup(input: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Random } fails { pressure.EffectError } {
+    let c: Credentials = db_credentials(input)?
+    let taken: Option<i64> = sql"SELECT id FROM users WHERE name = ${c.name}".scalar_opt<i64>() catch {
+        _ => fail broken(),
+    }
+    if taken is .Some(_) { fail refused("that name is taken") }
+    let hash: str = pressure.hash_password(c.password) catch {
+        _ => fail broken(),
+    }
+    // Two sign-ups racing for one name: the UNIQUE constraint refuses the second.
+    let a: Account = sql"INSERT INTO users(name, password) VALUES(${c.name}, $hash) RETURNING id, name".returning_one<Account>() catch {
+        _ => fail refused("that name is taken"),
+    }
+    std.json.encode(a)
+}
+
+priv fn db_login(input: str, decoy: str) -> str needs { sql.Db, crypto.Crypto } fails { pressure.EffectError } {
+    let c: Credentials = db_credentials(input)?
+    let found: Option<User> = sql"SELECT id, name, password FROM users WHERE name = ${c.name}".query_opt<User>() catch {
+        _ => fail broken(),
+    }
+    match found {
+        .Some(u) => {
+            if pressure.verify_password(c.password, u.password) {
+                return std.json.encode(Account { id: u.id, name: u.name.clone() })
+            }
+        },
+        .None => {
+            if pressure.verify_password(c.password, decoy) { fail broken() }
+        },
+    }
+    fail refused("wrong name or password")
+}
+
+priv fn db_list(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
+    let t: TodoInput = db_todo_input(input)?
+    let todos: Vec<Todo> = sql"SELECT id, text, done FROM todos WHERE user_id = ${t.user} ORDER BY id".query_as<Todo>() catch {
+        _ => fail broken(),
+    }
+    std.json.encode(todos)
+}
+
+priv fn db_add(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
+    let t: TodoInput = db_todo_input(input)?
+    let n: i64 = sql"SELECT count(*) FROM todos WHERE user_id = ${t.user}".scalar<i64>() catch {
+        _ => fail broken(),
+    }
+    if n >= MAX_TODOS { fail refused("a list holds at most $MAX_TODOS todos") }
+    let _added = sql"INSERT INTO todos(user_id, text) VALUES(${t.user}, ${t.text})".exec() catch {
+        _ => fail broken(),
+    }
+    "ok"
+}
+
+priv fn db_toggle(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
+    let t: TodoInput = db_todo_input(input)?
+    let _changed = sql"UPDATE todos SET done = 1 - done WHERE id = ${t.id} AND user_id = ${t.user}".exec() catch {
+        _ => fail broken(),
+    }
+    "ok"
+}
+
+priv fn db_remove(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
+    let t: TodoInput = db_todo_input(input)?
+    let _removed = sql"DELETE FROM todos WHERE id = ${t.id} AND user_id = ${t.user}".exec() catch {
+        _ => fail broken(),
+    }
+    "ok"
+}
