@@ -1,10 +1,11 @@
 # Pressure todo
 
-A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.3.0. It covers
+A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.4.0. It covers
 accounts, a SQLite database and server-rendered pages:
 
 - **Accounts:** sign up, log in and log out. Passwords are hashed with Argon2id, and a log-in
-  takes as long for an unknown name as for a wrong password.
+  takes as long for an unknown name as for a wrong password. After 5 wrong passwords a name is
+  locked for 5 minutes, whatever address the guesses come from.
 - **Sessions:** the logged-in user lives in Pressure's encrypted session cookie, so the server
   keeps no session table.
 - **Todos:** add, tick and delete them, stored per user in `todo.db` (SQLite, through Blood's
@@ -67,7 +68,8 @@ Security, beyond Pressure's defaults:
 
 - **Unaudited crypto:** Blood's own cryptography is unaudited, and it hashes the passwords and
   seals the session cookie here.
-- **No log-in rate limit:** Pressure's rate limit needs a trusted proxy to identify clients. To
-  slow password guessing in production, put the app behind a proxy and enable
-  `e.rate_limit(...)` with `trusted_proxies`.
+- **Lockouts work both ways:** anyone can lock an account for 5 minutes by guessing wrong on
+  purpose. That's the usual cost of account lockouts.
+- **No per-address rate limit:** Pressure's rate limit needs a trusted proxy to identify
+  clients. Behind a proxy, add `e.rate_limit(...)` with `trusted_proxies` as well.
 - **One process:** SQLite allows one writer at a time, so the app serves from a single process.

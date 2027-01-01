@@ -78,13 +78,15 @@ pub fn migrations() -> Vec<sql.Migration> {
 }
 
 /// The effects, over whichever `sql.Db` is provided. Migrations run when the layer starts.
-layer todo.Store: pressure.Effects needs { sql.Db, crypto.Crypto, std.sys.Random } fails { sql.Error, crypto.Error, std.os.Errno } {
+layer todo.Store: pressure.Effects needs { sql.Db, crypto.Crypto, std.sys.Random, std.sys.Clock } fails { sql.Error, crypto.Error, std.os.Errno } {
     let _applied: u64 = sql.migrate(migrations())?
     // Checked against when a name is unknown, so a login takes as long whether or not it exists.
     let decoy: str = pressure.hash_password("not anyone's password")?
+    // 5 log-in tries per name, then 5 minutes locked.
+    let throttle: pressure.Throttle = pressure.Throttle.new(pressure.ThrottleConfig {})?
     fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
         if signup_op().is(op) { return signup_op().answer(db_signup(signup_op().input(input)?)?) }
-        if login_op().is(op) { return login_op().answer(db_login(login_op().input(input)?, decoy)?) }
+        if login_op().is(op) { return login_op().answer(db_login(login_op().input(input)?, decoy, throttle)?) }
         if list_op().is(op) { return list_op().answer(db_list(list_op().input(input)?)?) }
         if add_op().is(op) { return add_op().answer(db_add(add_op().input(input)?)?) }
         if toggle_op().is(op) { return toggle_op().answer(db_toggle(toggle_op().input(input)?)?) }
@@ -112,13 +114,17 @@ priv fn db_signup(c: Credentials) -> Account needs { sql.Db, crypto.Crypto, std.
     a
 }
 
-priv fn db_login(c: Credentials, decoy: str) -> Account needs { sql.Db, crypto.Crypto } fails { pressure.EffectError } {
+priv fn db_login(c: Credentials, decoy: str, throttle: pressure.Throttle) -> Account needs { sql.Db, crypto.Crypto, std.sys.Clock } fails { pressure.EffectError } {
+    // Counted before the lookup, so guessing at unknown names costs tries too.
+    let wait: u64 = throttle.attempt(c.name, pressure.now_ms())
+    if wait > 0 { fail refused("Too many tries for ${c.name}. Try again in ${(wait + 59) / 60} min.") }
     let found: Option<User> = sql"SELECT id, name, password FROM users WHERE name = ${c.name}".query_opt<User>() catch {
         _ => fail broken(),
     }
     match found {
         .Some(u) => {
             if pressure.verify_password(c.password, u.password) {
+                throttle.succeeded(c.name)
                 return Account { id: u.id, name: u.name.clone() }
             }
         },

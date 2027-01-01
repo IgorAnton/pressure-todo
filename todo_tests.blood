@@ -120,3 +120,33 @@ test "forged sessions and cross-site posts are refused, and pages carry a strict
         }
     }
 }
+
+test "after five wrong passwords a name is locked, even for the right one" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Random.Live, crypto.Unaudited, sql.sqlite.Memory } {
+        provide { todo.Store, http.SseHub.Memory(http.SseHubConfig {}) } {
+            provide { todo.Http } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let _ = srv.call(t_form("/signup", "", "name=ada&password=lovelace1815"))
+                let _ = srv.call(t_form("/signup", "", "name=bob&password=builder123"))
+                for _ in 0..5 {
+                    let wrong = srv.call(t_form("/login", "", "name=ada&password=guess12345"))
+                    let told: str = t_jar((wrong.header("set-cookie") ?? "").to_owned(), "")
+                    assert srv.call(http.TestReq.get("/login").header("Cookie", told)).body_text()?.contains("wrong name or password")
+                }
+                let right = srv.call(t_form("/login", "", "name=ada&password=lovelace1815"))
+                assert right.header("location") == .Some("/login?name=ada")
+                let locked: str = t_jar((right.header("set-cookie") ?? "").to_owned(), "")
+                assert srv.call(http.TestReq.get("/login").header("Cookie", locked)).body_text()?.contains("Too many tries for ada. Try again in 5 min.")
+                // Other names are unaffected, and a right password clears a name's tries.
+                let _ = srv.call(t_form("/login", "", "name=bob&password=wrongwrong"))
+                let bob = srv.call(t_form("/login", "", "name=bob&password=builder123"))
+                assert bob.header("location") == .Some("/")
+                // Unknown names are throttled too.
+                for _ in 0..5 { let _ = srv.call(t_form("/login", "", "name=nobody&password=whatever1")) }
+                let nobody = srv.call(t_form("/login", "", "name=nobody&password=whatever1"))
+                let said: str = t_jar((nobody.header("set-cookie") ?? "").to_owned(), "")
+                assert srv.call(http.TestReq.get("/login").header("Cookie", said)).body_text()?.contains("Too many tries for nobody.")
+            }
+        }
+    }
+}
