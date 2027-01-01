@@ -1,12 +1,8 @@
-// The database: users and their todos in SQLite. Handlers reach it only through these effects,
-// with JSON in and out:
+// The database: users and their todos in SQLite. Handlers reach it only through the typed
+// operations below, which both sides share.
 //
-// - `user.signup`, `user.login`: `Credentials` in, `Account` out.
-// - `todo.list`: `TodoInput` in, the user's `Todo`s out.
-// - `todo.add`, `todo.toggle`, `todo.delete`: `TodoInput` in, `"ok"` out.
-//
-// The user in a `TodoInput` comes from the session, never from the form, and every todo query
-// filters on it, so nobody can see or change another user's todos.
+// The user in every todo operation comes from the session, never from the form, and every todo
+// query filters on it, so nobody can see or change another user's todos.
 
 namespace todo
 
@@ -39,12 +35,31 @@ pub struct Credentials {
     pub password: str,
 }
 
-@derive(std.Json)
-pub struct TodoInput {
+/// Whose todos.
+@derive(Copy, std.Json)
+pub struct Owner {
     pub user: i64,
-    pub id: i64,
+}
+
+@derive(std.Json)
+pub struct NewTodo {
+    pub user: i64,
     pub text: str,
 }
+
+/// One of `user`'s todos.
+@derive(Copy, std.Json)
+pub struct TodoRef {
+    pub user: i64,
+    pub id: i64,
+}
+
+pub fn signup_op() -> pressure.Op<Credentials, Account> { pressure.Op.new("user.signup") }
+pub fn login_op() -> pressure.Op<Credentials, Account> { pressure.Op.new("user.login") }
+pub fn list_op() -> pressure.Op<Owner, Vec<Todo>> { pressure.Op.new("todo.list") }
+pub fn add_op() -> pressure.Op<NewTodo, pressure.Done> { pressure.Op.new("todo.add") }
+pub fn toggle_op() -> pressure.Op<TodoRef, pressure.Done> { pressure.Op.new("todo.toggle") }
+pub fn delete_op() -> pressure.Op<TodoRef, pressure.Done> { pressure.Op.new("todo.delete") }
 
 pub fn migrations() -> Vec<sql.Migration> {
     [
@@ -68,15 +83,13 @@ layer todo.Store: pressure.Effects needs { sql.Db, crypto.Crypto, std.sys.Random
     // Checked against when a name is unknown, so a login takes as long whether or not it exists.
     let decoy: str = pressure.hash_password("not anyone's password")?
     fn perform(op: str, input: str) -> str fails { pressure.EffectError } {
-        match op {
-            "user.signup" => db_signup(input)?,
-            "user.login" => db_login(input, decoy)?,
-            "todo.list" => db_list(input)?,
-            "todo.add" => db_add(input)?,
-            "todo.toggle" => db_toggle(input)?,
-            "todo.delete" => db_remove(input)?,
-            _ => fail pressure.EffectError { message: "no effect named $op" },
-        }
+        if signup_op().is(op) { return signup_op().answer(db_signup(signup_op().input(input)?)?) }
+        if login_op().is(op) { return login_op().answer(db_login(login_op().input(input)?, decoy)?) }
+        if list_op().is(op) { return list_op().answer(db_list(list_op().input(input)?)?) }
+        if add_op().is(op) { return add_op().answer(db_add(add_op().input(input)?)?) }
+        if toggle_op().is(op) { return toggle_op().answer(db_toggle(toggle_op().input(input)?)?) }
+        if delete_op().is(op) { return delete_op().answer(db_remove(delete_op().input(input)?)?) }
+        fail pressure.EffectError { message: "no effect named $op" }
     }
 }
 
@@ -84,20 +97,7 @@ priv fn refused(message: str) -> pressure.EffectError { pressure.EffectError { m
 
 priv fn broken() -> pressure.EffectError { pressure.EffectError { message: "the database failed; try again" } }
 
-priv fn db_credentials(input: str) -> Credentials fails { pressure.EffectError } {
-    std.json.decode<Credentials>(input) catch {
-        _ => fail refused("bad effect input"),
-    }
-}
-
-priv fn db_todo_input(input: str) -> TodoInput fails { pressure.EffectError } {
-    std.json.decode<TodoInput>(input) catch {
-        _ => fail refused("bad effect input"),
-    }
-}
-
-priv fn db_signup(input: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Random } fails { pressure.EffectError } {
-    let c: Credentials = db_credentials(input)?
+priv fn db_signup(c: Credentials) -> Account needs { sql.Db, crypto.Crypto, std.sys.Random } fails { pressure.EffectError } {
     let taken: Option<i64> = sql"SELECT id FROM users WHERE name = ${c.name}".scalar_opt<i64>() catch {
         _ => fail broken(),
     }
@@ -109,18 +109,17 @@ priv fn db_signup(input: str) -> str needs { sql.Db, crypto.Crypto, std.sys.Rand
     let a: Account = sql"INSERT INTO users(name, password) VALUES(${c.name}, $hash) RETURNING id, name".returning_one<Account>() catch {
         _ => fail refused("that name is taken"),
     }
-    std.json.encode(a)
+    a
 }
 
-priv fn db_login(input: str, decoy: str) -> str needs { sql.Db, crypto.Crypto } fails { pressure.EffectError } {
-    let c: Credentials = db_credentials(input)?
+priv fn db_login(c: Credentials, decoy: str) -> Account needs { sql.Db, crypto.Crypto } fails { pressure.EffectError } {
     let found: Option<User> = sql"SELECT id, name, password FROM users WHERE name = ${c.name}".query_opt<User>() catch {
         _ => fail broken(),
     }
     match found {
         .Some(u) => {
             if pressure.verify_password(c.password, u.password) {
-                return std.json.encode(Account { id: u.id, name: u.name.clone() })
+                return Account { id: u.id, name: u.name.clone() }
             }
         },
         .None => {
@@ -130,16 +129,14 @@ priv fn db_login(input: str, decoy: str) -> str needs { sql.Db, crypto.Crypto } 
     fail refused("wrong name or password")
 }
 
-priv fn db_list(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
-    let t: TodoInput = db_todo_input(input)?
+priv fn db_list(t: Owner) -> Vec<Todo> needs { sql.Db } fails { pressure.EffectError } {
     let todos: Vec<Todo> = sql"SELECT id, text, done FROM todos WHERE user_id = ${t.user} ORDER BY id".query_as<Todo>() catch {
         _ => fail broken(),
     }
-    std.json.encode(todos)
+    todos
 }
 
-priv fn db_add(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
-    let t: TodoInput = db_todo_input(input)?
+priv fn db_add(t: NewTodo) -> pressure.Done needs { sql.Db } fails { pressure.EffectError } {
     let n: i64 = sql"SELECT count(*) FROM todos WHERE user_id = ${t.user}".scalar<i64>() catch {
         _ => fail broken(),
     }
@@ -147,21 +144,19 @@ priv fn db_add(input: str) -> str needs { sql.Db } fails { pressure.EffectError 
     let _added = sql"INSERT INTO todos(user_id, text) VALUES(${t.user}, ${t.text})".exec() catch {
         _ => fail broken(),
     }
-    "ok"
+    pressure.Done {}
 }
 
-priv fn db_toggle(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
-    let t: TodoInput = db_todo_input(input)?
+priv fn db_toggle(t: TodoRef) -> pressure.Done needs { sql.Db } fails { pressure.EffectError } {
     let _changed = sql"UPDATE todos SET done = 1 - done WHERE id = ${t.id} AND user_id = ${t.user}".exec() catch {
         _ => fail broken(),
     }
-    "ok"
+    pressure.Done {}
 }
 
-priv fn db_remove(input: str) -> str needs { sql.Db } fails { pressure.EffectError } {
-    let t: TodoInput = db_todo_input(input)?
+priv fn db_remove(t: TodoRef) -> pressure.Done needs { sql.Db } fails { pressure.EffectError } {
     let _removed = sql"DELETE FROM todos WHERE id = ${t.id} AND user_id = ${t.user}".exec() catch {
         _ => fail broken(),
     }
-    "ok"
+    pressure.Done {}
 }

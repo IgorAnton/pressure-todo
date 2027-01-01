@@ -1,6 +1,6 @@
 # Pressure todo
 
-A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.2.2. It covers
+A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.3.0. It covers
 accounts, a SQLite database and server-rendered pages:
 
 - **Accounts:** sign up, log in and log out. Passwords are hashed with Argon2id, and a log-in
@@ -48,10 +48,14 @@ handled, and that forged sessions and cross-site posts are refused.
 | `pages.blood` | The HTML pages and the stylesheet |
 | `todo_tests.blood` | End-to-end tests |
 
-Pressure handlers are pure, so they can't open the database themselves. Each one calls
-`c.perform("todo.add", input, then)`, and the `todo.Store` effects layer runs the SQL. The user
-id in every effect comes from the session, never from the form, and every todo query filters on
-it.
+Pressure handlers are pure, so they can't open the database themselves. Each one runs a typed
+operation, such as `c.perform_op(add_op(), NewTodo { user, text }, changed)`, and the
+`todo.Store` effects layer runs the SQL. The operations in `store.blood` fix the input and answer
+types for both sides, so the compiler checks them. The user id in every operation comes from the
+session, never from the form, and every todo query filters on it.
+
+Forms are read with `c.bind_form`, answered with `c.see_other`, and errors reach the next page
+through `c.flash` and `c.take_flash`.
 
 Security, beyond Pressure's defaults:
 - **Content-Security-Policy:** pages send a strict CSP, with no scripts at all, styles only from

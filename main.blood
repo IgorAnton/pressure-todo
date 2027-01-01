@@ -16,22 +16,17 @@ pub const MAX_TODO_BYTES: u64 = 200
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-/// Sends the browser to `path` with a GET: the answer to every form post.
-priv fn go(mut c: pressure.Ctx<State>, path: str) { let _ = c.redirect(303, path) }
-
 /// Shows `message` on the next page.
-priv fn flash(mut c: pressure.Ctx<State>, message: str) { let _ = c.session_set("flash", message) }
-
-priv fn take_flash(mut c: pressure.Ctx<State>) -> str {
-    let f: str = c.session("flash") ?? ""
-    if !f.is_empty() { c.session_remove("flash") }
-    f
-}
+priv fn flash(mut c: pressure.Ctx<State>, message: str) { let _ = c.flash(message) }
 
 /// The logged-in user's id, or 0.
 priv fn user(mut c: pressure.Ctx<State>) -> i64 { std.num.parse_i64(c.session("user") ?? "") ?? 0 }
 
-priv fn todo_input(user: i64, id: i64, text: str) -> str { std.json.encode(TodoInput { user, id, text: text.clone() }) }
+/// The form on the todo list.
+@derive(std.Json)
+pub struct TodoForm {
+    pub text: str,
+}
 
 /// A name is 1 to 32 bytes of letters, digits, `-`, `_` and `.`.
 priv fn valid_name(name: str) -> bool {
@@ -65,7 +60,7 @@ priv fn csp(mut c: pressure.Ctx<State>, s: State) {
 /// Sends visitors who aren't logged in to the log-in page.
 priv fn require_user(mut c: pressure.Ctx<State>, s: State) {
     if user(mut c) == 0 {
-        go(mut c, "/login")
+        c.see_other("/login")
         return c.abort()
     }
     c.next(s)
@@ -76,31 +71,37 @@ priv fn require_user(mut c: pressure.Ctx<State>, s: State) {
 // ---------------------------------------------------------------------------------------------
 
 priv fn signup_page(mut c: pressure.Ctx<State>, _s: State) {
-    if user(mut c) != 0 { return go(mut c, "/") }
-    let f: str = take_flash(mut c)
+    if user(mut c) != 0 { return c.see_other("/") }
+    let f: str = c.take_flash()
     let form = AccountForm { title: "Sign up", action: "/signup", button: "Create account", other: "I have an account", other_link: "/login" }
     c.html(200, account_form(form, c.default_query("name", ""), f))
 }
 
 priv fn login_page(mut c: pressure.Ctx<State>, _s: State) {
-    if user(mut c) != 0 { return go(mut c, "/") }
-    let f: str = take_flash(mut c)
+    if user(mut c) != 0 { return c.see_other("/") }
+    let f: str = c.take_flash()
     let form = AccountForm { title: "Log in", action: "/login", button: "Log in", other: "Create an account", other_link: "/signup" }
     c.html(200, account_form(form, c.default_query("name", ""), f))
 }
 
 /// Reads the form, or flashes why it can't be used and sends the user back.
 priv fn credentials(mut c: pressure.Ctx<State>, back: str) -> Option<Credentials> {
-    let name: str = (c.post_form("name") ?? "").trim()
-    let password: str = c.post_form("password") ?? ""
+    let form: Credentials = c.bind_form<State, Credentials>() catch {
+        pressure.BindError { .. } => {
+            c.see_other(back)
+            return .None
+        },
+    }
+    let name: str = form.name.trim()
+    let password: str = form.password.clone()
     if !valid_name(name) {
         flash(mut c, "A name is 1 to $MAX_NAME_BYTES letters, digits, '-', '_' or '.'.")
-        go(mut c, back)
+        c.see_other(back)
         return .None
     }
     if password.len() < MIN_PASSWORD_BYTES || password.len() > MAX_PASSWORD_BYTES {
         flash(mut c, "A password is $MIN_PASSWORD_BYTES to $MAX_PASSWORD_BYTES characters.")
-        go(mut c, "$back?name=$name")
+        c.see_other("$back?name=$name")
         return .None
     }
     .Some(Credentials { name: name.clone(), password: password.clone() })
@@ -108,37 +109,35 @@ priv fn credentials(mut c: pressure.Ctx<State>, back: str) -> Option<Credentials
 
 priv fn signup(mut c: pressure.Ctx<State>, _s: State) {
     let creds: Credentials = credentials(mut c, "/signup") ?? return
-    c.perform("user.signup", std.json.encode(creds), entered)
+    c.perform_op(signup_op(), creds, entered)
 }
 
 priv fn login(mut c: pressure.Ctx<State>, _s: State) {
     let creds: Credentials = credentials(mut c, "/login") ?? return
-    c.perform("user.login", std.json.encode(creds), entered)
+    c.perform_op(login_op(), creds, entered)
 }
 
 /// After a sign-up or log-in: keeps the account in a fresh session, or explains what went wrong.
 priv fn entered(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
-    match r {
-        .Ok(json) => {
-            let a: Account = std.json.decode<Account>(json) catch {
-                e => return failed(mut c, "bad account data: ${std.text.show(e)}"),
-            }
+    // Sign-up and log-in answer alike, so either op decodes the answer.
+    match login_op().result(r) {
+        .Ok(a) => {
             c.session_clear()
             let _ = c.session_set("user", "${a.id}")
             let _ = c.session_set("name", a.name)
-            go(mut c, "/")
+            c.see_other("/")
         },
         .Err(msg) => {
             let name: str = (c.post_form("name") ?? "").trim()
             flash(mut c, msg)
-            go(mut c, "${c.path()}?name=$name")
+            c.see_other("${c.path()}?name=$name")
         },
     }
 }
 
 priv fn logout(mut c: pressure.Ctx<State>, _s: State) {
     c.session_clear()
-    go(mut c, "/login")
+    c.see_other("/login")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -147,17 +146,14 @@ priv fn logout(mut c: pressure.Ctx<State>, _s: State) {
 
 priv fn home(mut c: pressure.Ctx<State>, _s: State) {
     let u: i64 = user(mut c)
-    c.perform("todo.list", todo_input(u, 0, ""), show)
+    c.perform_op(list_op(), Owner { user: u }, show)
 }
 
 priv fn show(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
-    match r {
-        .Ok(json) => {
-            let todos: Vec<Todo> = std.json.decode<Vec<Todo>>(json) catch {
-                e => return failed(mut c, "bad todo data: ${std.text.show(e)}"),
-            }
+    match list_op().result(r) {
+        .Ok(todos) => {
             let name: str = c.session("name") ?? ""
-            let f: str = take_flash(mut c)
+            let f: str = c.take_flash()
             c.html(200, todo_list(name, todos, f))
         },
         .Err(msg) => failed(mut c, msg),
@@ -165,14 +161,17 @@ priv fn show(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
 }
 
 priv fn add(mut c: pressure.Ctx<State>, _s: State) {
-    let text: str = (c.post_form("text") ?? "").trim()
-    if text.is_empty() { return go(mut c, "/") }
+    let form: TodoForm = c.bind_form<State, TodoForm>() catch {
+        pressure.BindError { .. } => return c.see_other("/"),
+    }
+    let text: str = form.text.trim()
+    if text.is_empty() { return c.see_other("/") }
     if text.len() > MAX_TODO_BYTES {
         flash(mut c, "A todo is at most $MAX_TODO_BYTES characters.")
-        return go(mut c, "/")
+        return c.see_other("/")
     }
     let u: i64 = user(mut c)
-    c.perform("todo.add", todo_input(u, 0, text), changed)
+    c.perform_op(add_op(), NewTodo { user: u, text: text.clone() }, changed)
 }
 
 /// The todo id in the path, or 0.
@@ -180,18 +179,18 @@ priv fn todo_id(c: pressure.Ctx<State>) -> i64 { std.num.parse_i64(c.param("id")
 
 priv fn toggle(mut c: pressure.Ctx<State>, _s: State) {
     let u: i64 = user(mut c)
-    c.perform("todo.toggle", todo_input(u, todo_id(c), ""), changed)
+    c.perform_op(toggle_op(), TodoRef { user: u, id: todo_id(c) }, changed)
 }
 
 priv fn delete(mut c: pressure.Ctx<State>, _s: State) {
     let u: i64 = user(mut c)
-    c.perform("todo.delete", todo_input(u, todo_id(c), ""), changed)
+    c.perform_op(delete_op(), TodoRef { user: u, id: todo_id(c) }, changed)
 }
 
 /// After a change: back to the list, with the reason if it was refused.
 priv fn changed(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
     if r is .Err(msg) { flash(mut c, msg) }
-    go(mut c, "/")
+    c.see_other("/")
 }
 
 priv fn style(mut c: pressure.Ctx<State>, _s: State) {
