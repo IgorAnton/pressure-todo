@@ -43,7 +43,7 @@ priv fn valid_name(name: str) -> bool {
 /// Answers the error page for an effect that failed in a way the user can't fix.
 priv fn failed(mut c: pressure.Ctx<State>, message: str) {
     c.log("effect failed: $message")
-    c.html(500, page("Something went wrong", "<h1>Something went wrong</h1><p>${html.escape_text(message)}</p><p><a href=\"/\">Back</a></p>"))
+    c.render(500, page("Something went wrong", html"<h1>Something went wrong</h1><p>$message</p><p><a href=\"/\">Back</a></p>"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -74,14 +74,14 @@ priv fn signup_page(mut c: pressure.Ctx<State>, _s: State) {
     if user(mut c) != 0 { return c.see_other("/") }
     let f: str = c.take_flash()
     let form = AccountForm { title: "Sign up", action: "/signup", button: "Create account", other: "I have an account", other_link: "/login" }
-    c.html(200, account_form(form, c.default_query("name", ""), f))
+    c.render(200, account_form(form, c.default_query("name", ""), f))
 }
 
 priv fn login_page(mut c: pressure.Ctx<State>, _s: State) {
     if user(mut c) != 0 { return c.see_other("/") }
     let f: str = c.take_flash()
     let form = AccountForm { title: "Log in", action: "/login", button: "Log in", other: "Create an account", other_link: "/signup" }
-    c.html(200, account_form(form, c.default_query("name", ""), f))
+    c.render(200, account_form(form, c.default_query("name", ""), f))
 }
 
 /// Reads the form, or flashes why it can't be used and sends the user back.
@@ -154,7 +154,7 @@ priv fn show(mut c: pressure.Ctx<State>, _s: State, r: Result<str, str>) {
         .Ok(todos) => {
             let name: str = c.session("name") ?? ""
             let f: str = c.take_flash()
-            c.html(200, todo_list(name, todos, f))
+            c.render(200, todo_list(name, todos, f))
         },
         .Err(msg) => failed(mut c, msg),
     }

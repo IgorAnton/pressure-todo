@@ -1,6 +1,6 @@
 # Pressure todo
 
-A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.4.0. It covers
+A todo app built with [Pressure](https://github.com/IgorAnton/Pressure) 0.5.0. It covers
 accounts, a SQLite database and server-rendered pages:
 
 - **Accounts:** sign up, log in and log out. Passwords are hashed with Argon2id, and a log-in
@@ -10,8 +10,8 @@ accounts, a SQLite database and server-rendered pages:
   keeps no session table.
 - **Todos:** add, tick and delete them, stored per user in `todo.db` (SQLite, through Blood's
   `sql` package). Migrations run at start-up.
-- **Plain HTML forms:** every page works without JavaScript, and every value from a user is
-  escaped.
+- **Plain HTML forms:** every page works without JavaScript. Pages are `html` templates, which
+  escape each value for where it lands, so nothing is escaped by hand.
 
 ## Run it
 
@@ -46,7 +46,7 @@ handled, and that forged sessions and cross-site posts are refused.
 |---|---|
 | `main.blood` | Routes, handlers, middleware, and the server |
 | `store.blood` | The database: migrations, and the effects handlers call |
-| `pages.blood` | The HTML pages and the stylesheet |
+| `pages.blood` | The HTML pages, as `html` templates, and the stylesheet |
 | `todo_tests.blood` | End-to-end tests |
 
 Pressure handlers are pure, so they can't open the database themselves. Each one runs a typed

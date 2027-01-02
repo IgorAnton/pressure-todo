@@ -41,12 +41,12 @@ Lock {
     LockedDep {
       name: "pressure"
       url: "https://github.com/IgorAnton/Pressure"
-      version: "0.4.0"
-      ref: "refs/tags/v0.4.0"
-      commit: "fd6d585c2b4d03b8417d0b1d3e160dba40290568"
-      hash: "blake3:6d572271ee6b6f45d7d3265f1de56488e583e6d25f38c316b25cce9f1c88ea6f"
+      version: "0.5.0"
+      ref: "refs/tags/v0.5.0"
+      commit: "3f510cec339a3d09f824ee1e0fa6571e72716620"
+      hash: "blake3:88add25b6bf00654f94e6dcae6d7d65dd41323ec85dda3802b46c2a3980b285f"
       path: "pressure"
-      deps: ["crypto", "http", "tls"]
+      deps: ["crypto", "html", "http", "tls"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {

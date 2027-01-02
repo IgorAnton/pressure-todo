@@ -1,22 +1,21 @@
-// The HTML pages. Every value from a user goes through `html.escape_text` or
-// `html.escape_attr`, so a todo like `<script>` shows as text.
+// The HTML pages, as `html` templates: each value is escaped for the spot it lands in, so a todo
+// like `<script>` shows as text and nothing here escapes by hand.
 
 namespace todo
 
-priv fn cat(parts: Vec<str>) -> str { std.text.join(parts, "") }
-
 /// A whole page around `body`.
-pub fn page(title: str, body: str) -> str {
-    cat([
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">",
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
-        "<title>${html.escape_text(title)}</title><link rel=\"stylesheet\" href=\"/style.css\"></head>",
-        "<body><main>$body</main></body></html>\n",
-    ])
+pub fn page(title: str, body: html.Html) -> html.Html {
+    html"""
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>$title</title><link rel="stylesheet" href="/style.css"></head>
+    <body><main>$body</main></body></html>
+    """
 }
 
-priv fn flash_box(flash: str) -> str {
-    if flash.is_empty() { "" } else { "<p class=\"flash\" role=\"alert\">${html.escape_text(flash)}</p>" }
+priv fn flash_box(flash: str) -> html.Html {
+    if flash.is_empty() { html.Html.empty() } else { html"<p class=\"flash\" role=\"alert\">$flash</p>" }
 }
 
 /// The fixed text of the log-in or sign-up page.
@@ -31,56 +30,60 @@ pub struct AccountForm {
 }
 
 /// The log-in or sign-up page, with `name` filled in and `flash` shown above it.
-pub fn account_form(f: AccountForm, name: str, flash: str) -> str {
+pub fn account_form(f: AccountForm, name: str, flash: str) -> html.Html {
     let title: str = f.title.clone()
     let action: str = f.action.clone()
     let button: str = f.button.clone()
     let other: str = f.other.clone()
     let other_link: str = f.other_link.clone()
-    page(title, cat([
-        "<h1>${html.escape_text(title)}</h1>${flash_box(flash)}",
-        "<form method=\"post\" action=\"${html.escape_attr(action)}\" class=\"account\">",
-        "<label>Name <input name=\"name\" value=\"${html.escape_attr(name)}\" maxlength=\"32\" required autofocus autocomplete=\"username\"></label>",
-        "<label>Password <input name=\"password\" type=\"password\" minlength=\"8\" maxlength=\"128\" required autocomplete=\"current-password\"></label>",
-        "<button>${html.escape_text(button)}</button></form>",
-        "<p class=\"other\"><a href=\"${html.escape_attr(other_link)}\">${html.escape_text(other)}</a></p>",
-    ]))
+    let notice: html.Html = flash_box(flash)
+    page(title, html"""
+        <h1>$title</h1>$notice
+        <form method="post" action="$action" class="account">
+        <label>Name <input name="name" value="$name" maxlength="32" required autofocus autocomplete="username"></label>
+        <label>Password <input name="password" type="password" minlength="8" maxlength="128" required autocomplete="current-password"></label>
+        <button>$button</button></form>
+        <p class="other"><a href="$other_link">$other</a></p>
+        """)
 }
 
-priv fn todo_item(t: Todo) -> str {
+priv fn todo_item(t: Todo) -> html.Html {
     let mark: str = if t.done { "✓" } else { "" }
     let state: str = if t.done { "done" } else { "open" }
     let label: str = if t.done { "Mark as not done" } else { "Mark as done" }
-    cat([
-        "<li class=\"$state\">",
-        "<form method=\"post\" action=\"/todos/${t.id}/toggle\"><button class=\"check\" aria-label=\"$label\">$mark</button></form>",
-        "<span class=\"text\">${html.escape_text(t.text)}</span>",
-        "<form method=\"post\" action=\"/todos/${t.id}/delete\"><button class=\"delete\" aria-label=\"Delete\">×</button></form>",
-        "</li>",
-    ])
+    let id: i64 = t.id
+    let text: str = t.text.clone()
+    html"""
+    <li class="$state">
+    <form method="post" action="/todos/$id/toggle"><button class="check" aria-label="$label">$mark</button></form>
+    <span class="text">$text</span>
+    <form method="post" action="/todos/$id/delete"><button class="delete" aria-label="Delete">×</button></form>
+    </li>
+    """
 }
 
 /// The todo list of user `name`.
-pub fn todo_list(name: str, todos: [Todo], flash: str) -> str {
+pub fn todo_list(name: str, todos: [Todo], flash: str) -> html.Html {
     let open: u64 = 0
     for t in todos { if !t.done { open += 1 } }
-    let items: Vec<str> = [todo_item(t) for t in todos]
-    let list: str = if todos.is_empty() {
-        "<p class=\"empty\">Nothing to do yet.</p>"
+    let items: Vec<html.Html> = [todo_item(t) for t in todos]
+    let list: html.Html = if todos.is_empty() {
+        html"<p class=\"empty\">Nothing to do yet.</p>"
     } else {
-        "<ul class=\"todos\">${std.text.join(items, "")}</ul>"
+        html"<ul class=\"todos\">$items</ul>"
     }
     let left: str = if open == 1 { "1 left" } else { "$open left" }
-    page("Todos", cat([
-        "<header><h1>Todos</h1><form method=\"post\" action=\"/logout\" class=\"logout\">",
-        "<span>${html.escape_text(name)}</span><button>Log out</button></form></header>",
-        flash_box(flash),
-        "<form method=\"post\" action=\"/todos\" class=\"add\">",
-        "<input name=\"text\" maxlength=\"200\" placeholder=\"What needs doing?\" aria-label=\"New todo\" required autofocus>",
-        "<button>Add</button></form>",
-        list,
-        "<p class=\"count\">$left</p>",
-    ]))
+    let notice: html.Html = flash_box(flash)
+    page("Todos", html"""
+        <header><h1>Todos</h1><form method="post" action="/logout" class="logout">
+        <span>$name</span><button>Log out</button></form></header>
+        $notice
+        <form method="post" action="/todos" class="add">
+        <input name="text" maxlength="200" placeholder="What needs doing?" aria-label="New todo" required autofocus>
+        <button>Add</button></form>
+        $list
+        <p class="count">$left</p>
+        """)
 }
 
 pub const STYLE: str = """
