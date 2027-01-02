@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: linux-x86_64
+          - os: macos-15
+            asset: macos-arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: "0.0.28"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+
+      - name: Install Blood
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.asset }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          cd "$RUNNER_TEMP"
+          curl -fsSL "$base/$archive" -o "$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          mkdir blood && tar -xzf "$archive" -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/Library/Caches/blood
+          key: blood-${{ matrix.asset }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - run: blood --version
+      - name: Fetch packages and check package.lock is current
+        run: |
+          blood pkg fetch
+          blood pkg lock --frozen
+      - run: blood test
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: blood build todo.main -o todo
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          B=http://localhost:8080
+          start() {
+            ./todo 2> server.log & pid=$!
+            for i in $(seq 1 100); do curl -fs -o /dev/null $B/login && return; sleep 0.1; done
+            cat server.log; exit 1
+          }
+          start
+          test "$(curl -s -o /dev/null -w '%{http_code}' $B/)" = "303"
+          curl -s -c jar -b jar -o /dev/null -d 'name=ada&password=lovelace1815' $B/signup
+          curl -s -c jar -b jar -o /dev/null --data-urlencode 'text=<script>alert(1)</script>' $B/todos
+          page="$(curl -s -c jar -b jar $B/)"
+          echo "$page" | grep -q '&lt;script&gt;alert(1)&lt;/script&gt;'
+          ! echo "$page" | grep -q '<script>'
+          # Cross-site posts are refused.
+          test "$(curl -s -b jar -o /dev/null -w '%{http_code}' -H 'Sec-Fetch-Site: cross-site' -d 'text=x' $B/todos)" = "403"
+          # The todo and the session survive a restart.
+          kill -INT "$pid"; wait "$pid"
+          start
+          curl -s -b jar $B/ | grep -q '<span>ada</span>'
+          curl -s -b jar $B/ | grep -q '&lt;script&gt;'
+          kill -INT "$pid"; wait "$pid"
+          cat server.log
